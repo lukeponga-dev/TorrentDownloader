@@ -18,7 +18,9 @@ A small Windows torrent client in a single `.exe`. No installer, no account.
 5. Close the browser tab any time — downloads keep running while the app is
    open. Reopen the `.exe` to see them again; unfinished downloads resume.
 
-Features: per-file selection, global download/upload speed limits
+Features: a download queue (max active downloads in Settings, default 3,
+0 = unlimited; reorder with the Queue buttons, Force start bypasses it),
+per-file selection, global download/upload speed limits
 (Settings, in KB/s, 0 = unlimited) plus per-torrent limits on each
 torrent's card (both apply — the lower one wins), pause/resume, remove (keep files) or remove + delete
 files, speeds/peers/ETA, copy magnet, open download folder, and settings for

@@ -44,7 +44,7 @@
   .b-paused,.b-selecting{background:rgba(255,180,84,.16);color:var(--warn)}
   .choose{margin-top:13px;background:rgba(255,180,84,.09);border:1px solid rgba(255,180,84,.35);border-radius:11px;padding:13px 15px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:14px}
   .choose span{flex:1;min-width:200px}
-  .b-metadata{background:rgba(139,152,169,.18);color:#b9c4d2}
+  .b-metadata,.b-queued{background:rgba(139,152,169,.18);color:#b9c4d2}
   .b-error{background:rgba(255,92,92,.16);color:var(--danger)}
   .bar{height:9px;background:var(--panel2);border-radius:6px;overflow:hidden;margin:13px 0 9px}
   .bar>div{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:6px;transition:width .6s}
@@ -115,7 +115,12 @@
         <label for="upLimit">Upload limit (KB/s, 0 = unlimited)</label>
         <input type="number" id="upLimit" min="0" step="50" value="0">
       </div>
+      <div>
+        <label for="maxActive">Max active downloads (0 = unlimited)</label>
+        <input type="number" id="maxActive" min="0" step="1" value="3">
+      </div>
     </div>
+    <div class="hint">Torrents beyond the active limit wait in the queue and start automatically as slots free up. Seeding finished torrents doesn't use a slot.</div>
     <label class="check"><input type="checkbox" id="seedCheck"> Keep seeding after a download finishes</label>
     <label class="check"><input type="checkbox" id="askCheck"> Ask which files to download before starting (multi-file torrents)</label>
   </section>
@@ -161,6 +166,7 @@ function render(state){
   if(document.activeElement !== $('saveDir')) $('saveDir').value = state.saveDir;
   if(document.activeElement !== $('downLimit')) $('downLimit').value = state.downloadLimitKBps;
   if(document.activeElement !== $('upLimit')) $('upLimit').value = state.uploadLimitKBps;
+  if(document.activeElement !== $('maxActive')) $('maxActive').value = state.maxActiveDownloads;
   $('seedCheck').checked = state.seedAfterComplete;
   $('askCheck').checked = state.askFileSelection;
 
@@ -212,6 +218,9 @@ function render(state){
         <button class="ghost" data-act="files" data-id="${t.id}">Files (${(t.files||[]).length})</button>
         <button class="ghost" data-act="open" data-id="${t.id}">Open folder</button>
         <button class="ghost" data-act="copy" data-id="${t.id}">Copy magnet</button>
+        <button class="ghost" data-act="move-up" data-id="${t.id}" title="Move up the download queue">↑ Queue</button>
+        <button class="ghost" data-act="move-down" data-id="${t.id}" title="Move down the download queue">↓ Queue</button>
+        ${t.queued || t.forceStart ? `<button class="ghost" data-act="force-toggle" data-id="${t.id}">${t.forceStart ? 'Unforce' : 'Force start'}</button>` : ''}
         <button class="danger" data-act="remove" data-id="${t.id}">Remove</button>
         <button class="danger" data-act="delete" data-id="${t.id}">Remove + delete files</button>
       </div>
@@ -351,8 +360,12 @@ $('list').addEventListener('click', async e=>{
 $('saveDirBtn').onclick = async ()=>{
   const down = parseInt($('downLimit').value, 10);
   const up = parseInt($('upLimit').value, 10);
+  const maxActive = parseInt($('maxActive').value, 10);
   if(isNaN(down) || down < 0 || isNaN(up) || up < 0){
     toast('Speed limits must be 0 or more (KB/s).'); return;
+  }
+  if(isNaN(maxActive) || maxActive < 0){
+    toast('Max active downloads must be 0 or more.'); return;
   }
   try{
     await api('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -361,7 +374,8 @@ $('saveDirBtn').onclick = async ()=>{
         seedAfterComplete:$('seedCheck').checked,
         askFileSelection:$('askCheck').checked,
         downloadLimitKBps:down,
-        uploadLimitKBps:up
+        uploadLimitKBps:up,
+        maxActiveDownloads:maxActive
       })});
     toast(down || up
       ? `Settings saved. Limits: ↓ ${down ? down+' KB/s' : 'unlimited'} · ↑ ${up ? up+' KB/s' : 'unlimited'}`

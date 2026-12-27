@@ -35,7 +35,7 @@ import (
 //go:embed ui.html
 var uiHTML []byte
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 // ---------- persisted state ----------
 
@@ -56,10 +56,16 @@ type entry struct {
 	// (the global limit in Settings still applies).
 	DownloadLimitKBps int `json:"downloadLimitKBps,omitempty"`
 	UploadLimitKBps   int `json:"uploadLimitKBps,omitempty"`
+	// QueueOrder decides download-queue priority (lower goes first).
+	QueueOrder int64 `json:"queueOrder,omitempty"`
+	// ForceStart bypasses the download queue for this torrent.
+	ForceStart bool `json:"forceStart,omitempty"`
 
 	t           *torrent.Torrent `json:"-"`
 	downLimiter *rate.Limiter    `json:"-"`
 	upLimiter   *rate.Limiter    `json:"-"`
+	queued      bool             `json:"-"`
+	queuePos    int              `json:"-"`
 	err         string           `json:"-"`
 	downSpeed   float64          `json:"-"`
 	upSpeed     float64          `json:"-"`
@@ -72,10 +78,13 @@ type persistedState struct {
 	SaveDir           string `json:"saveDir"`
 	SeedAfterComplete bool   `json:"seedAfterComplete"`
 	// Speed limits in KB/s; 0 means unlimited.
-	DownloadLimitKBps int      `json:"downloadLimitKBps"`
-	UploadLimitKBps   int      `json:"uploadLimitKBps"`
-	AskFileSelection  bool     `json:"askFileSelection"`
-	Entries           []*entry `json:"entries"`
+	DownloadLimitKBps int  `json:"downloadLimitKBps"`
+	UploadLimitKBps   int  `json:"uploadLimitKBps"`
+	AskFileSelection  bool `json:"askFileSelection"`
+	// MaxActiveDownloads caps how many torrents download at once; the rest
+	// wait in the queue. 0 means unlimited (queue off).
+	MaxActiveDownloads int      `json:"maxActiveDownloads"`
+	Entries            []*entry `json:"entries"`
 }
 
 // ---------- engine ----------
@@ -127,7 +136,7 @@ func newEngine(dataDir, saveDirOverride string) (*engine, error) {
 		return nil, err
 	}
 	e := &engine{dataDir: dataDir}
-	e.state = persistedState{SaveDir: defaultSaveDir(), SeedAfterComplete: true, AskFileSelection: true}
+	e.state = persistedState{SaveDir: defaultSaveDir(), SeedAfterComplete: true, AskFileSelection: true, MaxActiveDownloads: 3}
 	if b, err := os.ReadFile(e.statePath()); err == nil {
 		_ = json.Unmarshal(b, &e.state)
 	}
@@ -152,6 +161,22 @@ func newEngine(dataDir, saveDirOverride string) (*engine, error) {
 	}
 	e.client = cl
 
+	// Give restored entries queue positions if they predate the queue.
+	ordered := append([]*entry(nil), e.state.Entries...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].AddedAt.Before(ordered[j].AddedAt) })
+	var nextOrder int64 = 1
+	for _, en := range ordered {
+		if en.QueueOrder >= nextOrder {
+			nextOrder = en.QueueOrder + 1
+		}
+	}
+	for _, en := range ordered {
+		if en.QueueOrder == 0 {
+			en.QueueOrder = nextOrder
+			nextOrder++
+		}
+	}
+
 	// Re-add everything from last time so downloads resume.
 	for _, en := range e.state.Entries {
 		if err := e.attach(en); err != nil {
@@ -159,6 +184,9 @@ func newEngine(dataDir, saveDirOverride string) (*engine, error) {
 			log.Printf("restore %s: %v", en.ID, err)
 		}
 	}
+	e.mu.Lock()
+	e.applyQueueLocked()
+	e.mu.Unlock()
 	go e.sampler()
 	return e, nil
 }
@@ -247,6 +275,7 @@ func (e *engine) attach(en *entry) error {
 			}
 		}
 		e.applySelectionLocked(en)
+		e.applyQueueLocked()
 		e.saveLocked()
 		e.mu.Unlock()
 	}()
@@ -277,6 +306,82 @@ func (e *engine) applySelectionLocked(en *entry) {
 			f.Cancel()
 		} else {
 			f.Download()
+		}
+	}
+}
+
+// nextQueueOrderLocked returns a queue position after all existing ones.
+func (e *engine) nextQueueOrderLocked() int64 {
+	var max int64
+	for _, en := range e.state.Entries {
+		if en.QueueOrder > max {
+			max = en.QueueOrder
+		}
+	}
+	return max + 1
+}
+
+// isCompleteLocked reports whether the selected files are fully downloaded.
+func (e *engine) isCompleteLocked(en *entry) bool {
+	if en.t == nil || en.t.Info() == nil {
+		return false
+	}
+	length, completed, _ := e.selectedTotals(en)
+	return length > 0 && completed >= length
+}
+
+// applyQueueLocked decides which torrents may transfer data right now:
+// paused / awaiting-selection torrents never do, completed torrents seed
+// (subject to the seeding setting) without using a download slot, and
+// incomplete torrents download only within MaxActiveDownloads, in queue
+// order, unless force-started. Caller must hold e.mu.
+func (e *engine) applyQueueLocked() {
+	ordered := append([]*entry(nil), e.state.Entries...)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].QueueOrder != ordered[j].QueueOrder {
+			return ordered[i].QueueOrder < ordered[j].QueueOrder
+		}
+		return ordered[i].AddedAt.Before(ordered[j].AddedAt)
+	})
+	active := 0
+	waiting := 0
+	for _, en := range ordered {
+		en.queued = false
+		en.queuePos = 0
+		if en.t == nil {
+			continue
+		}
+		switch {
+		case en.Paused || en.AwaitingSelection:
+			en.t.DisallowDataDownload()
+			en.t.DisallowDataUpload()
+		case e.isCompleteLocked(en):
+			en.t.AllowDataDownload()
+			if e.state.SeedAfterComplete {
+				en.t.AllowDataUpload()
+			} else {
+				en.t.DisallowDataUpload()
+			}
+		case en.t.Info() != nil && func() bool { l, _, _ := e.selectedTotals(en); return l == 0 }():
+			// No files selected: nothing to download.
+			en.t.DisallowDataDownload()
+			if e.state.SeedAfterComplete {
+				en.t.AllowDataUpload()
+			} else {
+				en.t.DisallowDataUpload()
+			}
+		case en.ForceStart || e.state.MaxActiveDownloads <= 0 || active < e.state.MaxActiveDownloads:
+			if !en.ForceStart {
+				active++
+			}
+			en.t.AllowDataDownload()
+			en.t.AllowDataUpload()
+		default:
+			waiting++
+			en.queued = true
+			en.queuePos = waiting
+			en.t.DisallowDataDownload()
+			en.t.DisallowDataUpload()
 		}
 	}
 }
@@ -342,6 +447,7 @@ func (e *engine) addMagnet(input string) error {
 	en := &entry{
 		ID: id, Magnet: magnet, SaveDir: e.state.SaveDir, AddedAt: time.Now(),
 		AwaitingSelection: e.state.AskFileSelection,
+		QueueOrder:        e.nextQueueOrderLocked(),
 	}
 	if spec.DisplayName != "" {
 		en.Name = spec.DisplayName
@@ -350,6 +456,7 @@ func (e *engine) addMagnet(input string) error {
 		return err
 	}
 	e.state.Entries = append(e.state.Entries, en)
+	e.applyQueueLocked()
 	e.saveLocked()
 	return nil
 }
@@ -383,11 +490,13 @@ func (e *engine) addTorrentFile(data []byte) error {
 		ID: id, Magnet: magnet, TorrentFile: saved,
 		Name: info.Name, SaveDir: e.state.SaveDir, AddedAt: time.Now(),
 		AwaitingSelection: e.state.AskFileSelection,
+		QueueOrder:        e.nextQueueOrderLocked(),
 	}
 	if err := e.attach(en); err != nil {
 		return err
 	}
 	e.state.Entries = append(e.state.Entries, en)
+	e.applyQueueLocked()
 	e.saveLocked()
 	return nil
 }
@@ -417,12 +526,9 @@ func (e *engine) sampler() {
 			}
 			en.lastDown, en.lastUp, en.lastSample = st.BytesReadData.Int64(), st.BytesWrittenData.Int64(), now
 
-			if !en.Paused && !en.AwaitingSelection && en.t.Info() != nil && !e.state.SeedAfterComplete {
-				if length, completed, _ := e.selectedTotals(en); length > 0 && completed >= length {
-					en.t.DisallowDataUpload()
-				}
-			}
 		}
+		// Completing a torrent frees its slot for the next in queue.
+		e.applyQueueLocked()
 		e.mu.Unlock()
 	}
 }
@@ -437,6 +543,7 @@ func (e *engine) action(act, id string, deselected []string, downLimit, upLimit 
 	switch act {
 	case "pause":
 		en.Paused = true
+		en.ForceStart = false
 		if en.t != nil {
 			en.t.DisallowDataDownload()
 			en.t.DisallowDataUpload()
@@ -475,6 +582,40 @@ func (e *engine) action(act, id string, deselected []string, downLimit, upLimit 
 			}
 		}
 		e.applySelectionLocked(en)
+	case "force-toggle":
+		en.ForceStart = !en.ForceStart
+		if en.ForceStart {
+			en.Paused = false
+			en.AwaitingSelection = false
+			if en.t == nil {
+				if err := e.attach(en); err != nil {
+					return nil, err
+				}
+			} else {
+				e.applySelectionLocked(en)
+			}
+		}
+	case "move-up", "move-down":
+		ordered := append([]*entry(nil), e.state.Entries...)
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].QueueOrder != ordered[j].QueueOrder {
+				return ordered[i].QueueOrder < ordered[j].QueueOrder
+			}
+			return ordered[i].AddedAt.Before(ordered[j].AddedAt)
+		})
+		for i, other := range ordered {
+			if other != en {
+				continue
+			}
+			j := i - 1
+			if act == "move-down" {
+				j = i + 1
+			}
+			if j >= 0 && j < len(ordered) {
+				en.QueueOrder, ordered[j].QueueOrder = ordered[j].QueueOrder, en.QueueOrder
+			}
+			break
+		}
 	case "set-limits":
 		for _, lim := range []*int{downLimit, upLimit} {
 			if lim != nil && (*lim < 0 || *lim > 10000000) {
@@ -537,6 +678,7 @@ func (e *engine) action(act, id string, deselected []string, downLimit, upLimit 
 	default:
 		return nil, fmt.Errorf("unknown action")
 	}
+	e.applyQueueLocked()
 	e.saveLocked()
 	return map[string]any{"ok": true}, nil
 }
@@ -585,6 +727,9 @@ type torrentView struct {
 	SelectedCompleted int64      `json:"selectedCompleted"`
 	DownloadLimitKBps int        `json:"downloadLimitKBps"`
 	UploadLimitKBps   int        `json:"uploadLimitKBps"`
+	Queued            bool       `json:"queued"`
+	QueuePosition     int        `json:"queuePosition"`
+	ForceStart        bool       `json:"forceStart"`
 	DownSpeed         float64    `json:"downSpeed"`
 	UpSpeed           float64    `json:"upSpeed"`
 	Peers             int        `json:"peers"`
@@ -603,7 +748,8 @@ func (e *engine) view() map[string]any {
 	for _, en := range entries {
 		v := torrentView{ID: en.ID, Name: en.Name, Paused: en.Paused,
 			AwaitingSelection: en.AwaitingSelection, Error: en.err, Files: []fileView{},
-			DownloadLimitKBps: en.DownloadLimitKBps, UploadLimitKBps: en.UploadLimitKBps}
+			DownloadLimitKBps: en.DownloadLimitKBps, UploadLimitKBps: en.UploadLimitKBps,
+			Queued: en.queued, QueuePosition: en.queuePos, ForceStart: en.ForceStart}
 		deselected := make(map[string]bool, len(en.Deselected))
 		for _, path := range en.Deselected {
 			deselected[path] = true
@@ -637,6 +783,9 @@ func (e *engine) view() map[string]any {
 			v.Status, v.StatusLabel = "metadata", "Fetching metadata"
 		case en.AwaitingSelection:
 			v.Status, v.StatusLabel = "selecting", "Choose files"
+		case en.queued:
+			v.Status = "queued"
+			v.StatusLabel = fmt.Sprintf("Queued #%d", en.queuePos)
 		case v.SelectedLength == 0:
 			v.Status, v.StatusLabel = "paused", "No files selected"
 		case v.SelectedCompleted >= v.SelectedLength && e.state.SeedAfterComplete:
@@ -646,7 +795,7 @@ func (e *engine) view() map[string]any {
 		default:
 			v.Status, v.StatusLabel = "downloading", "Downloading"
 		}
-		if en.Paused || en.AwaitingSelection {
+		if en.Paused || en.AwaitingSelection || en.queued {
 			v.DownSpeed, v.UpSpeed = 0, 0
 		}
 		totDown += v.DownSpeed
@@ -654,24 +803,26 @@ func (e *engine) view() map[string]any {
 		views = append(views, v)
 	}
 	return map[string]any{
-		"torrents":          views,
-		"saveDir":           e.state.SaveDir,
-		"seedAfterComplete": e.state.SeedAfterComplete,
-		"downloadLimitKBps": e.state.DownloadLimitKBps,
-		"uploadLimitKBps":   e.state.UploadLimitKBps,
-		"askFileSelection":  e.state.AskFileSelection,
-		"totalDown":         totDown,
-		"totalUp":           totUp,
-		"version":           version,
+		"torrents":           views,
+		"saveDir":            e.state.SaveDir,
+		"seedAfterComplete":  e.state.SeedAfterComplete,
+		"downloadLimitKBps":  e.state.DownloadLimitKBps,
+		"uploadLimitKBps":    e.state.UploadLimitKBps,
+		"askFileSelection":   e.state.AskFileSelection,
+		"maxActiveDownloads": e.state.MaxActiveDownloads,
+		"totalDown":          totDown,
+		"totalUp":            totUp,
+		"version":            version,
 	}
 }
 
 type settingsUpdate struct {
-	SaveDir           *string `json:"saveDir"`
-	SeedAfterComplete *bool   `json:"seedAfterComplete"`
-	DownloadLimitKBps *int    `json:"downloadLimitKBps"`
-	UploadLimitKBps   *int    `json:"uploadLimitKBps"`
-	AskFileSelection  *bool   `json:"askFileSelection"`
+	SaveDir            *string `json:"saveDir"`
+	SeedAfterComplete  *bool   `json:"seedAfterComplete"`
+	DownloadLimitKBps  *int    `json:"downloadLimitKBps"`
+	UploadLimitKBps    *int    `json:"uploadLimitKBps"`
+	AskFileSelection   *bool   `json:"askFileSelection"`
+	MaxActiveDownloads *int    `json:"maxActiveDownloads"`
 }
 
 func (e *engine) updateSettings(u settingsUpdate) error {
@@ -701,16 +852,16 @@ func (e *engine) updateSettings(u settingsUpdate) error {
 	if u.AskFileSelection != nil {
 		e.state.AskFileSelection = *u.AskFileSelection
 	}
+	if u.MaxActiveDownloads != nil {
+		if *u.MaxActiveDownloads < 0 || *u.MaxActiveDownloads > 1000 {
+			return fmt.Errorf("max active downloads must be between 0 and 1000")
+		}
+		e.state.MaxActiveDownloads = *u.MaxActiveDownloads
+	}
 	if u.SeedAfterComplete != nil {
 		e.state.SeedAfterComplete = *u.SeedAfterComplete
-		if e.state.SeedAfterComplete {
-			for _, en := range e.state.Entries {
-				if en.t != nil && !en.Paused && !en.AwaitingSelection {
-					en.t.AllowDataUpload()
-				}
-			}
-		}
 	}
+	e.applyQueueLocked()
 	e.saveLocked()
 	return nil
 }
