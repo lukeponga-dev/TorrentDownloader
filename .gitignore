@@ -1,0 +1,4 @@
+*.exe
+rsrc_*.syso
+icon.ico
+icon.png
